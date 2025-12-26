@@ -228,31 +228,67 @@ def _drop_rare_identities(
 class CustomTrainer(BasicTrainer):
     """Custom trainer with periodic evaluation support."""
     
-    def __init__(self, *args, eval_interval_ratio=0.1, eval_callback=None, use_amp=False, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        dataset,
+        model,
+        objective,
+        optimizer,
+        epochs,
+        scheduler=None,
+        device="cuda",
+        batch_size=128,
+        num_workers=1,
+        accumulation_steps=1,
+        epoch_callback=None,
+        eval_interval_ratio=0.1,
+        periodic_eval_callback=None,
+        use_amp=False
+    ):
+        super().__init__(
+            dataset=dataset,
+            model=model,
+            objective=objective,
+            optimizer=optimizer,
+            epochs=epochs,
+            scheduler=scheduler,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            accumulation_steps=accumulation_steps,
+            epoch_callback=epoch_callback
+        )
         self.eval_interval_ratio = eval_interval_ratio
-        self.eval_callback = eval_callback
+        self.periodic_eval_callback = periodic_eval_callback
         self.use_amp = use_amp
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.scaler = torch.amp.GradScaler() if use_amp else None
+        self.scaler = torch.amp.GradScaler() if use_amp and device == "cuda" else None
+        self._step = 0
     
     def train(self):
-        loader = self.train_loader
+        """Override train to add step-level tracking."""
+        loader = torch.utils.data.DataLoader(
+            self.dataset,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers
+        )
         total_steps = len(loader) * self.epochs
         eval_interval = max(1, int(total_steps * self.eval_interval_ratio))
         print(f"Total steps: {total_steps}, Eval interval: {eval_interval}")
         
         for e in range(self.epochs):
-            epoch_data = self.train_epoch(loader)
-            if self.callbacks:
-                self.callbacks(e, epoch_data)
+            epoch_data = self._train_epoch(loader)
+            self.epoch += 1
+            if self.scheduler:
+                self.scheduler.step()
+            if self.epoch_callback:
+                self.epoch_callback(self.epoch, epoch_data)
     
-    def train_epoch(self, loader):
-        model = self.model
-        model.train()
+    def _train_epoch(self, loader):
+        self.model.train()
         losses = []
         
-        for i, batch in enumerate(tqdm(loader, desc=f"Epoch {self.current_epoch}: ")):
+        for i, batch in enumerate(tqdm(loader, desc=f"Epoch {self.epoch}: ")):
             x, y = batch
             x = x.to(self.device)
             y = y.to(self.device)
@@ -261,24 +297,23 @@ class CustomTrainer(BasicTrainer):
             
             if self.use_amp and self.device == "cuda":
                 with torch.amp.autocast("cuda"):
-                    out = model(x)
+                    out = self.model(x)
                     loss = self.objective(out, y)
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                out = model(x)
+                out = self.model(x)
                 loss = self.objective(out, y)
                 loss.backward()
                 self.optimizer.step()
             
             losses.append(loss.item())
+            self._step += 1
             
-            if self.eval_callback is not None:
-                step = self.current_epoch * len(loader) + i
-                self.eval_callback(step, loss.item())
+            if self.periodic_eval_callback is not None:
+                self.periodic_eval_callback(self._step, loss.item())
         
-        self.current_epoch += 1
         return {"train_loss_epoch_avg": np.mean(losses)}
 
 
@@ -421,18 +456,19 @@ def hyperparam_search(
                 )
             
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-            callbacks = EpochCallbacks([EpochLog()])
+            epoch_cb = EpochCallbacks([EpochLog("logs-hpcv")])
             
             trainer = CustomTrainer(
+                dataset=tr_ds,
                 model=model,
                 objective=objective,
                 optimizer=optimizer,
-                scheduler=scheduler,
-                train_dataset=tr_ds,
                 epochs=epochs,
+                scheduler=scheduler,
+                device=device,
                 batch_size=batch_size,
                 num_workers=num_workers,
-                callbacks=callbacks,
+                epoch_callback=epoch_cb,
                 use_amp=use_amp
             )
             trainer.train()
@@ -625,7 +661,7 @@ def run_experiment(
         raise ValueError(f"Unknown optimizer: {optimizer_name}")
     
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    callbacks = EpochCallbacks([EpochLog(), EpochCheckpoint("logs")])
+    epoch_cb = EpochCallbacks([EpochLog("logs"), EpochCheckpoint("logs", save_step=25)])
     
     # WildFusion setup
     wildfusion_metric = None
@@ -645,16 +681,17 @@ def run_experiment(
     
     # Train
     trainer = CustomTrainer(
+        dataset=tr_ds,
         model=model,
         objective=objective,
         optimizer=optimizer,
-        scheduler=scheduler,
-        train_dataset=tr_ds,
         epochs=epochs,
+        scheduler=scheduler,
+        device=device,
         batch_size=batch_size,
         num_workers=num_workers,
-        callbacks=callbacks,
-        eval_callback=periodic_evaluator,
+        epoch_callback=epoch_cb,
+        periodic_eval_callback=periodic_evaluator,
         use_amp=use_amp
     )
     trainer.train()
@@ -677,18 +714,19 @@ def run_experiment(
             ft_opt = torch.optim.AdamW(ft_params, lr=ft_lr, weight_decay=1e-4)
         
         ft_sch = torch.optim.lr_scheduler.CosineAnnealingLR(ft_opt, T_max=finetune_epochs)
-        ft_cb = EpochCallbacks([EpochLog()])
+        ft_epoch_cb = EpochCallbacks([EpochLog("logs-ft")])
         
         ft_trainer = CustomTrainer(
+            dataset=ft_ds,
             model=model,
             objective=ft_obj,
             optimizer=ft_opt,
-            scheduler=ft_sch,
-            train_dataset=ft_ds,
             epochs=finetune_epochs,
+            scheduler=ft_sch,
+            device=device,
             batch_size=batch_size,
             num_workers=num_workers,
-            callbacks=ft_cb,
+            epoch_callback=ft_epoch_cb,
             use_amp=use_amp
         )
         ft_trainer.train()
