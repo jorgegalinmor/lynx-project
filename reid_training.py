@@ -38,12 +38,62 @@ def build_backbone(
     grad_checkpointing: bool = False
 ) -> Tuple[torch.nn.Module, int]:
     """
-    Create a timm backbone that outputs embeddings (num_classes=0),
+    Create a backbone that outputs embeddings (num_classes=0),
     and return (model, embedding_dim).
+    
+    Handles:
+    - Standard timm models
+    - HuggingFace Hub models with timm-compatible configs (e.g., MegaDescriptor)
+    - Custom HuggingFace Transformers models (e.g., MiewID) via auto_map
     """
-    model = timm.create_model(backbone_name, num_classes=0, pretrained=pretrained)
-    if grad_checkpointing:
+    is_hf_hub = backbone_name.startswith("hf-hub:")
+    
+    if is_hf_hub:
+        repo_id = backbone_name.replace("hf-hub:", "")
+        
+        # Check if it's a custom HF model (has auto_map) or timm-compatible
+        from huggingface_hub import hf_hub_download
+        import json
+        
+        config_path = hf_hub_download(repo_id=repo_id, filename="config.json")
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+        
+        if "auto_map" in config and "AutoModel" in config["auto_map"]:
+            # This is a custom HuggingFace Transformers model
+            print(f"[INFO] Loading custom HF model: {repo_id}")
+            from transformers import AutoModel
+            
+            model = AutoModel.from_pretrained(repo_id, trust_remote_code=True)
+            
+            # Always determine embedding dimension by running a forward pass
+            # Config values like fc_dim may not match actual model output
+            model.eval()
+            with torch.no_grad():
+                x = torch.zeros(1, 3, img_size, img_size)
+                y = model(x)
+                if isinstance(y, dict):
+                    # Some models return dicts
+                    y = y.get("embeddings") or y.get("last_hidden_state") or list(y.values())[0]
+                emb = y.shape[-1]
+            
+            print(f"[INFO] Detected embedding dimension: {emb}")
+            
+            if grad_checkpointing and hasattr(model, 'gradient_checkpointing_enable'):
+                model.gradient_checkpointing_enable()
+            
+            return model, int(emb)
+        else:
+            # Standard timm-compatible HF model (has 'architecture' key)
+            model = timm.create_model(backbone_name, num_classes=0, pretrained=pretrained)
+    else:
+        # Standard timm model
+        model = timm.create_model(backbone_name, num_classes=0, pretrained=pretrained)
+    
+    if grad_checkpointing and hasattr(model, 'set_grad_checkpointing'):
         model.set_grad_checkpointing(True)
+    
+    # Determine embedding dimension
     emb = getattr(model, 'num_features', None)
     if emb is None:
         model.eval()
@@ -51,6 +101,7 @@ def build_backbone(
             x = torch.zeros(1, 3, img_size, img_size)
             y = model(x)
             emb = y.shape[1]
+    
     return model, int(emb)
 
 
@@ -109,18 +160,21 @@ def eval_reid(
     feature_extractor = DeepFeatures(backbone, device=device)
     feats = feature_extractor(dataset)
     
-    if len(feats) == 0:
+    # DeepFeatures returns a FeatureDataset with .features attribute
+    if hasattr(feats, 'features'):
+        feature_vecs = feats.features
+    elif isinstance(feats, np.ndarray):
+        feature_vecs = feats
+    else:
+        # Handle list of (feature, label) tuples
+        feats_list = list(feats)
+        if len(feats_list) > 0 and isinstance(feats_list[0], tuple):
+            feature_vecs = np.stack([f[0] for f in feats_list])
+        else:
+            feature_vecs = np.stack(feats_list)
+    
+    if len(feature_vecs) == 0:
         raise ValueError("DeepFeatures returned an empty feature list")
-    
-    # Get features as array
-    feats_list = []
-    first = True
-    for f in feats:
-        if first:
-            first = False
-        feats_list.append(f)
-    
-    feature_vecs = np.stack(feats_list)
     
     if len(feature_vecs.shape) != 2:
         raise ValueError(f"Expected features to be 2D (N,D), got shape {feature_vecs.shape}")

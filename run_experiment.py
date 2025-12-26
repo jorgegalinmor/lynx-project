@@ -19,6 +19,15 @@ You can also point --grid to a JSON file or JSON string describing the
 hyperparameter grid for run_experiment.
 """
 
+import warnings
+
+# Silence common PyTorch/HuggingFace warnings
+warnings.filterwarnings("ignore", message=".*copying from a non-meta parameter.*")
+warnings.filterwarnings("ignore", message=".*DataLoader will create.*worker.*")
+warnings.filterwarnings("ignore", message=".*suggested max number of worker.*")
+warnings.filterwarnings("ignore", category=UserWarning, module="torch.nn.modules.module")
+warnings.filterwarnings("ignore", category=UserWarning, module="torch.utils.data.dataloader")
+
 import argparse
 import json
 import time
