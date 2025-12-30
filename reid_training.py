@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Callable
 
+import optuna
 from tqdm import tqdm
 import numpy as np
 import pandas as pd
@@ -129,6 +130,65 @@ def make_transforms(img_size: int = 224) -> Tuple[T.Compose, T.Compose]:
     return train_rest, val_rest
 
 
+class DynamicMarginArcFace(torch.nn.Module):
+    """
+    ArcFace loss with dynamic margin scheduling (like MiewID).
+    Margin increases linearly from margin_start to margin_end over training.
+    """
+    
+    def __init__(
+        self,
+        num_classes: int,
+        embedding_size: int,
+        margin_start: float = 0.5,
+        margin_end: float = 1.0,
+        scale: float = 51.0,
+        total_steps: Optional[int] = None
+    ):
+        super().__init__()
+        self.arcface = ArcFaceLoss(
+            num_classes=num_classes,
+            embedding_size=embedding_size,
+            margin=margin_start,
+            scale=scale
+        )
+        self.margin_start = margin_start
+        self.margin_end = margin_end
+        self.scale = scale
+        self.total_steps = total_steps
+        self._current_step = 0
+    
+    def set_total_steps(self, total_steps: int):
+        """Set total training steps for margin scheduling."""
+        self.total_steps = total_steps
+    
+    def step(self):
+        """Update margin based on current training progress."""
+        self._current_step += 1
+        if self.total_steps is not None and self.total_steps > 0:
+            progress = min(1.0, self._current_step / self.total_steps)
+            new_margin = self.margin_start + progress * (self.margin_end - self.margin_start)
+            # Update the margin in the underlying ArcFaceLoss
+            if hasattr(self.arcface, 'm'):
+                self.arcface.m = new_margin
+            elif hasattr(self.arcface, 'margin'):
+                self.arcface.margin = new_margin
+    
+    def get_current_margin(self) -> float:
+        """Get current margin value."""
+        if hasattr(self.arcface, 'm'):
+            return self.arcface.m
+        elif hasattr(self.arcface, 'margin'):
+            return self.arcface.margin
+        return self.margin_start
+    
+    def forward(self, embeddings: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return self.arcface(embeddings, labels)
+    
+    def parameters(self):
+        return self.arcface.parameters()
+
+
 def build_objective(
     loss_type: str,
     num_classes: int,
@@ -137,9 +197,23 @@ def build_objective(
 ) -> torch.nn.Module:
     """Build loss function based on loss_type."""
     if loss_type == "arcface":
-        margin = params.get("margin", 0.5)
-        scale = params.get("scale", 64)
-        return ArcFaceLoss(num_classes=num_classes, embedding_size=embedding_dim, margin=margin, scale=scale)
+        # MiewID-style defaults: scale=51, dynamic margin from 0.5 to 1.0
+        margin_start = params.get("margin_start", params.get("margin", 0.5))
+        margin_end = params.get("margin_end", 1.0)
+        scale = params.get("scale", 51)  # MiewID default
+        use_dynamic_margin = params.get("dynamic_margin", True)
+        
+        if use_dynamic_margin:
+            return DynamicMarginArcFace(
+                num_classes=num_classes,
+                embedding_size=embedding_dim,
+                margin_start=margin_start,
+                margin_end=margin_end,
+                scale=scale
+            )
+        else:
+            margin = params.get("margin", 0.5)
+            return ArcFaceLoss(num_classes=num_classes, embedding_size=embedding_dim, margin=margin, scale=scale)
     elif loss_type == "triplet":
         mining = params.get("mining", "semi-hard")
         margin = params.get("margin", 0.2)
@@ -204,6 +278,10 @@ def eval_reid(
     yq = [labels[i] for i in q_idx]
     yg = [labels[i] for i in g_idx]
     
+    # Create metadata DataFrames for FeatureDataset (requires DataFrame, not list)
+    q_metadata = pd.DataFrame({'identity': yq})
+    g_metadata = pd.DataFrame({'identity': yg})
+    
     if wildfusion and wildfusion_metric is not None:
         col_label = getattr(dataset, 'col_label', 'identity')
         q_meta = dataset.metadata.iloc[q_idx].copy()
@@ -223,12 +301,12 @@ def eval_reid(
     else:
         # Cosine similarity
         sim = CosineSimilarity()(
-            FeatureDataset(Fq, yq),
-            FeatureDataset(Fg, yg)
+            FeatureDataset(Fq, q_metadata),
+            FeatureDataset(Fg, g_metadata)
         )
     
-    query_fd = FeatureDataset(Fq, yq)
-    gallery_fd = FeatureDataset(Fg, yg)
+    query_fd = FeatureDataset(Fq, q_metadata)
+    gallery_fd = FeatureDataset(Fg, g_metadata)
     
     # Compute top-1 accuracy and mAP
     top1 = 0
@@ -297,7 +375,8 @@ class CustomTrainer(BasicTrainer):
         epoch_callback=None,
         eval_interval_ratio=0.1,
         periodic_eval_callback=None,
-        use_amp=False
+        use_amp=False,
+        grad_clip_norm: float = 1.0
     ):
         super().__init__(
             dataset=dataset,
@@ -315,6 +394,7 @@ class CustomTrainer(BasicTrainer):
         self.eval_interval_ratio = eval_interval_ratio
         self.periodic_eval_callback = periodic_eval_callback
         self.use_amp = use_amp
+        self.grad_clip_norm = grad_clip_norm
         self.scaler = torch.amp.GradScaler() if use_amp and device == "cuda" else None
         self._step = 0
     
@@ -327,8 +407,13 @@ class CustomTrainer(BasicTrainer):
             num_workers=self.num_workers
         )
         total_steps = len(loader) * self.epochs
-        eval_interval = max(1, int(total_steps * self.eval_interval_ratio))
-        print(f"Total steps: {total_steps}, Eval interval: {eval_interval}")
+        self.eval_interval = max(1, int(total_steps * self.eval_interval_ratio))
+        print(f"Total steps: {total_steps}, Eval interval: {self.eval_interval}")
+        
+        # Set total steps for dynamic margin scheduling
+        if hasattr(self.objective, 'set_total_steps'):
+            self.objective.set_total_steps(total_steps)
+            print(f"[INFO] Dynamic margin enabled: {self.objective.margin_start} -> {self.objective.margin_end}")
         
         for e in range(self.epochs):
             epoch_data = self._train_epoch(loader)
@@ -336,7 +421,7 @@ class CustomTrainer(BasicTrainer):
             if self.scheduler:
                 self.scheduler.step()
             if self.epoch_callback:
-                self.epoch_callback(self.epoch, epoch_data)
+                self.epoch_callback(self, epoch_data=epoch_data)
     
     def _train_epoch(self, loader):
         self.model.train()
@@ -354,44 +439,76 @@ class CustomTrainer(BasicTrainer):
                     out = self.model(x)
                     loss = self.objective(out, y)
                 self.scaler.scale(loss).backward()
+                # Unscale before clipping
+                self.scaler.unscale_(self.optimizer)
+                # Gradient clipping to prevent NaN
+                torch.nn.utils.clip_grad_norm_(
+                    list(self.model.parameters()) + list(self.objective.parameters()),
+                    self.grad_clip_norm
+                )
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
                 out = self.model(x)
                 loss = self.objective(out, y)
                 loss.backward()
+                # Gradient clipping to prevent NaN
+                torch.nn.utils.clip_grad_norm_(
+                    list(self.model.parameters()) + list(self.objective.parameters()),
+                    self.grad_clip_norm
+                )
                 self.optimizer.step()
             
-            losses.append(loss.item())
+            # Step dynamic margin scheduler
+            if hasattr(self.objective, 'step'):
+                self.objective.step()
+            
+            # Check for NaN loss and skip if needed
+            loss_val = loss.item()
+            if math.isnan(loss_val):
+                print(f"[WARNING] NaN loss at step {self._step}, skipping...")
+                continue
+            
+            losses.append(loss_val)
             self._step += 1
             
-            if self.periodic_eval_callback is not None:
-                self.periodic_eval_callback(self._step, loss.item())
+            # Only evaluate at specified intervals
+            if self.periodic_eval_callback is not None and self._step % self.eval_interval == 0:
+                self.periodic_eval_callback(self._step, loss_val)
         
-        return {"train_loss_epoch_avg": np.mean(losses)}
+        return {"train_loss_epoch_avg": np.mean(losses) if losses else float('nan')}
 
 
 class PeriodicEvaluator:
     """Callback for periodic evaluation during training."""
     
-    def __init__(self, model, test_dataset, device, wildfusion=False, wildfusion_metric=None):
+    def __init__(self, model, test_dataset, device, wildfusion=False, wildfusion_metric=None, use_amp=False):
         self.model = model
         self.test_dataset = test_dataset
         self.device = device
         self.wildfusion = wildfusion
         self.wildfusion_metric = wildfusion_metric
+        self.use_amp = use_amp
         self.history = []
     
     def __call__(self, step, train_loss):
         print(f"\nEvaluating at step {step}...")
         self.model.eval()
-        metrics = eval_reid(
-            self.model, 
-            self.test_dataset, 
-            device=self.device,
-            wildfusion=self.wildfusion,
-            wildfusion_metric=self.wildfusion_metric
-        )
+        
+        # When using AMP, run evaluation in no_grad context
+        with torch.no_grad():
+            metrics = eval_reid(
+                self.model,
+                self.test_dataset,
+                device=self.device,
+                wildfusion=self.wildfusion,
+                wildfusion_metric=self.wildfusion_metric
+            )
+        
+        # Fully restore model to float32 (DeepFeatures may convert to half)
+        # Use .to() to ensure all parameters AND buffers are restored
+        self.model.to(device=self.device, dtype=torch.float32)
+        
         self.model.train()
         
         metrics['step'] = step
@@ -436,7 +553,7 @@ def hyperparam_search(
     device: str = "cuda",
     loss_type: str = "arcface",
     embedding_dim: Optional[int] = None,
-    n_splits: int = 3,
+    val_split: float = 0.2,
     epochs: int = 10,
     batch_size: int = 128,
     num_workers: int = 8,
@@ -445,97 +562,190 @@ def hyperparam_search(
     accumulation_steps: int = 4,
     use_amp: bool = False,
     grad_checkpointing: bool = False,
-    grid: Optional[Dict[str, list]] = None,
-    optimizer_name: str = "sgd"
+    n_trials: int = 100,
+    optimizer_name: str = "sgd",
+    dynamic_margin: bool = True
 ) -> Dict[str, object]:
-    """Hyperparameter search with cross-validation."""
+    """
+    Hyperparameter search using Optuna with a single train/val split.
+    
+    Optimizes hyperparameters to maximize mAP using Bayesian optimization.
+    
+    Args:
+        train_df: Training dataframe with 'identity' column
+        transforms: Tuple of (train_transform, val_transform)
+        backbone_name: Name of the backbone model
+        img_size: Input image size
+        pretrained: Whether to use pretrained weights
+        device: Device to train on ('cuda' or 'cpu')
+        loss_type: Loss function type ('arcface' or 'triplet')
+        embedding_dim: Embedding dimension (auto-detected if None)
+        val_split: Fraction of data to use for validation (default: 0.2)
+        epochs: Number of training epochs per trial
+        batch_size: Batch size for training
+        num_workers: Number of data loader workers
+        seed: Random seed for reproducibility
+        stratify_col: Column to stratify splits by
+        accumulation_steps: Gradient accumulation steps
+        use_amp: Whether to use automatic mixed precision
+        grad_checkpointing: Whether to use gradient checkpointing
+        n_trials: Number of Optuna trials (default: 100)
+        optimizer_name: Optimizer to use ('sgd' or 'adamw')
+        dynamic_margin: For ArcFace, whether to use dynamic margin scheduling.
+                       If False, uses static margin (only margin_start is used).
+    
+    Returns:
+        Dict with 'params' (best hyperparameters) and 'score' (best mAP)
+    """
     set_seed(seed)
     
     lt = loss_type.lower()
-    if lt == "arcface":
-        default_lr = 0.01
-    elif lt == "triplet":
-        default_lr = 0.001
-    else:
-        default_lr = 0.01
     
-    if grid is None:
-        if lt == "arcface":
-            grid = {"lr": [0.01, 0.001], "margin": [0.3, 0.5], "scale": [32, 64]}
-        else:  # triplet
-            grid = {"lr": [0.01, 0.001], "margin": [0.1, 0.2], "mining": ["semi-hard", "hard"]}
-    
-    keys = list(grid.keys())
-    combos = list(chain.from_iterable([[{k: v} for v in grid[k]] for k in keys]))
-    
-    # Flatten to single list of param dicts
-    from itertools import product
-    combos = [dict(zip(keys, v)) for v in product(*[grid[k] for k in keys])]
-    
+    # Create a single train/val split using StratifiedGroupKFold with n_splits based on val_split
+    # We use n_splits = int(1/val_split) to get approximately val_split fraction for validation
     y = _build_stratify_labels(train_df, stratify_col)
     groups = train_df['identity'].values
-    skf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     
-    best = {"params": combos[0], "score": 0.0}
+    # Calculate n_splits to achieve approximately val_split validation fraction
+    n_splits_calc = max(2, int(1 / val_split))
+    skf = StratifiedGroupKFold(n_splits=n_splits_calc, shuffle=True, random_state=seed)
     
-    for hp in combos:
-        fold_scores = []
-        for tr_idx, va_idx in skf.split(train_df, y, groups):
-            tr_sub = train_df.iloc[tr_idx]
-            va_sub = train_df.iloc[va_idx]
-            
-            tr_ds = WildlifeDataset(tr_sub, transform=transforms[0], col_label='identity')
-            va_ds = WildlifeDataset(va_sub, transform=transforms[1], col_label='identity')
-            
-            model, emb_dim = build_backbone(backbone_name, pretrained, img_size, grad_checkpointing)
-            embedding_dim_fold = embedding_dim if embedding_dim is not None else emb_dim
-            
-            objective = build_objective(
-                loss_type,
-                num_classes=tr_sub['identity'].nunique(),
-                embedding_dim=embedding_dim_fold,
-                params=hp
-            )
-            
-            lr = hp.get("lr", default_lr)
-            if optimizer_name == "sgd":
-                optimizer = torch.optim.SGD(
-                    list(model.parameters()) + list(objective.parameters()),
-                    lr=lr, momentum=0.9, weight_decay=1e-4
-                )
-            else:
-                optimizer = torch.optim.AdamW(
-                    list(model.parameters()) + list(objective.parameters()),
-                    lr=lr, weight_decay=1e-4
-                )
-            
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-            epoch_cb = EpochCallbacks([EpochLog("logs-hpcv")])
-            
-            trainer = CustomTrainer(
-                dataset=tr_ds,
-                model=model,
-                objective=objective,
-                optimizer=optimizer,
-                epochs=epochs,
-                scheduler=scheduler,
-                device=device,
-                batch_size=batch_size,
-                num_workers=num_workers,
-                epoch_callback=epoch_cb,
-                use_amp=use_amp
-            )
-            trainer.train()
-            
-            score = eval_reid(model, va_ds, device=device)["mAP"]
-            fold_scores.append(score)
+    # Get just the first split (single train/val split)
+    tr_idx, va_idx = next(iter(skf.split(train_df, y, groups)))
+    tr_sub = train_df.iloc[tr_idx]
+    va_sub = train_df.iloc[va_idx]
+    
+    print(f"[Optuna] Train/Val split: {len(tr_sub)} train, {len(va_sub)} val samples")
+    print(f"[Optuna] Train identities: {tr_sub['identity'].nunique()}, Val identities: {va_sub['identity'].nunique()}")
+    
+    # Pre-create validation dataset (same for all trials)
+    va_ds = WildlifeDataset(va_sub, transform=transforms[1], col_label='identity')
+    
+    def objective(trial: optuna.Trial) -> float:
+        """Optuna objective function to maximize mAP."""
         
-        mean_score = np.mean(fold_scores)
-        if mean_score > best["score"]:
-            best["score"] = mean_score
-            best["params"] = hp
+        # Suggest optimizer choice
+        optimizer_choice = trial.suggest_categorical("optimizer", ["sgd", "adamw"])
+        
+        # Suggest learning rate based on optimizer (SGD typically uses higher LR than AdamW)
+        if optimizer_choice == "sgd":
+            lr = trial.suggest_float("lr", 1e-3, 1e-1, log=True)
+        else:  # adamw
+            lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+        
+        # Suggest hyperparameters based on loss type
+        if lt == "arcface":
+            hp = {
+                "lr": lr,
+                "margin_start": trial.suggest_float("margin_start", 0.3, 0.7),
+                "scale": trial.suggest_int("scale", 30, 64),
+                "dynamic_margin": dynamic_margin,
+                "optimizer": optimizer_choice,
+            }
+            if dynamic_margin:
+                # Ensure margin_end >= margin_start
+                hp["margin_end"] = trial.suggest_float("margin_end", hp["margin_start"], 1.2)
+            else:
+                # Static margin: margin_end equals margin_start (no scheduling)
+                hp["margin_end"] = hp["margin_start"]
+        elif lt == "triplet":
+            hp = {
+                "lr": lr,
+                "margin": trial.suggest_float("margin", 0.05, 0.5),
+                "mining": trial.suggest_categorical("mining", ["semi-hard", "hard"]),
+                "optimizer": optimizer_choice,
+            }
+        else:
+            raise ValueError(f"Unknown loss_type: {loss_type}")
+        
+        # Create training dataset
+        tr_ds = WildlifeDataset(tr_sub, transform=transforms[0], col_label='identity')
+        
+        # Build model fresh for each trial
+        model, emb_dim = build_backbone(backbone_name, pretrained, img_size, grad_checkpointing)
+        embedding_dim_trial = embedding_dim if embedding_dim is not None else emb_dim
+        
+        loss_objective = build_objective(
+            loss_type,
+            num_classes=tr_sub['identity'].nunique(),
+            embedding_dim=embedding_dim_trial,
+            params=hp
+        )
+        
+        lr = hp["lr"]
+        if optimizer_choice == "sgd":
+            optimizer = torch.optim.SGD(
+                list(model.parameters()) + list(loss_objective.parameters()),
+                lr=lr, momentum=0.9, weight_decay=1e-4
+            )
+        else:
+            optimizer = torch.optim.AdamW(
+                list(model.parameters()) + list(loss_objective.parameters()),
+                lr=lr, weight_decay=1e-4
+            )
+        
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        epoch_cb = EpochCallbacks([EpochLog("logs-hpcv")])
+        
+        trainer = CustomTrainer(
+            dataset=tr_ds,
+            model=model,
+            objective=loss_objective,
+            optimizer=optimizer,
+            epochs=epochs,
+            scheduler=scheduler,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            epoch_callback=epoch_cb,
+            use_amp=use_amp
+        )
+        trainer.train()
+        
+        # Evaluate on validation set
+        score = eval_reid(model, va_ds, device=device)["mAP"]
+        
+        return score
     
-    return best
+    # Create Optuna study to maximize mAP
+    study = optuna.create_study(
+        direction="maximize",
+        sampler=optuna.samplers.TPESampler(seed=seed),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1)
+    )
+    
+    # Optimize with progress bar
+    study.optimize(
+        objective,
+        n_trials=n_trials,
+        show_progress_bar=True,
+        callbacks=[lambda study, trial: print(
+            f"Trial {trial.number}: mAP={trial.value:.4f}" if trial.value is not None else f"Trial {trial.number}: pruned"
+        )]
+    )
+    
+    # Print summary
+    print(f"\n{'='*50}")
+    print(f"Optuna Hyperparameter Search Complete")
+    print(f"{'='*50}")
+    print(f"Best trial: {study.best_trial.number}")
+    print(f"Best mAP: {study.best_value:.4f}")
+    print(f"Best hyperparameters:")
+    for key, value in study.best_params.items():
+        print(f"  {key}: {value}")
+    print(f"{'='*50}\n")
+    
+    # Build result dict matching expected format
+    best_params = dict(study.best_params)
+    # Add dynamic_margin flag to params for ArcFace
+    if lt == "arcface":
+        best_params["dynamic_margin"] = dynamic_margin
+    
+    return {
+        "params": best_params,
+        "score": study.best_value,
+        "study": study  # Include study object for further analysis
+    }
 
 
 def wildfusion_pipeline(model: torch.nn.Module, img_size: int = 224) -> WildFusion:
@@ -631,7 +841,6 @@ def run_experiment(
     model: Optional[torch.nn.Module] = None,
     loss_type: str = "arcface",
     hparam_cv: bool = True,
-    cv_splits: int = 3,
     epochs: int = 50,
     finetune_epochs: int = 10,
     batch_size: int = 128,
@@ -648,7 +857,8 @@ def run_experiment(
     stratify_col: Optional[str] = None,
     grid: Optional[Dict[str, list]] = None,
     wildfusion: bool = False,
-    optimizer_name: str = "sgd"
+    optimizer_name: str = "sgd",
+    n_trials: int = 100
 ) -> TrainResult:
     """Main experiment runner."""
     set_seed(seed)
@@ -667,8 +877,8 @@ def run_experiment(
             device=device,
             loss_type=loss_type,
             embedding_dim=embedding_dim,
-            n_splits=cv_splits,
-            epochs=epochs // 5,  # Shorter for CV
+            val_split=0.2,
+            epochs=epochs // 5,  # Shorter for HP search
             batch_size=batch_size,
             num_workers=num_workers,
             seed=seed,
@@ -676,7 +886,7 @@ def run_experiment(
             accumulation_steps=accumulation_steps,
             use_amp=use_amp,
             grad_checkpointing=grad_checkpointing,
-            grid=grid,
+            n_trials=n_trials,
             optimizer_name=optimizer_name
         )
         best = hparams["params"]
@@ -704,15 +914,16 @@ def run_experiment(
         params=best
     )
     
-    # Optimizer
-    lr = best.get("lr", 0.01)
+    # Optimizer - use optimizer from hyperparameter search if available
+    lr = best.get("lr", 0.001)
+    selected_optimizer = best.get("optimizer", optimizer_name)
     params = list(model.parameters()) + list(objective.parameters())
-    if optimizer_name == "sgd":
+    if selected_optimizer == "sgd":
         optimizer = torch.optim.SGD(params, lr=lr, momentum=0.9, weight_decay=1e-4)
-    elif optimizer_name == "adamw":
+    elif selected_optimizer == "adamw":
         optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
     else:
-        raise ValueError(f"Unknown optimizer: {optimizer_name}")
+        raise ValueError(f"Unknown optimizer: {selected_optimizer}")
     
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     epoch_cb = EpochCallbacks([EpochLog("logs"), EpochCheckpoint("logs", save_step=25)])
@@ -730,7 +941,8 @@ def run_experiment(
         test_dataset=te_ds,
         device=device,
         wildfusion=wildfusion,
-        wildfusion_metric=wildfusion_metric
+        wildfusion_metric=wildfusion_metric,
+        use_amp=use_amp
     )
     
     # Train
@@ -762,7 +974,7 @@ def run_experiment(
         
         ft_lr = lr * 0.1
         ft_params = list(model.parameters()) + list(ft_obj.parameters())
-        if optimizer_name == "sgd":
+        if selected_optimizer == "sgd":
             ft_opt = torch.optim.SGD(ft_params, lr=ft_lr, momentum=0.9, weight_decay=1e-4)
         else:
             ft_opt = torch.optim.AdamW(ft_params, lr=ft_lr, weight_decay=1e-4)
@@ -789,17 +1001,29 @@ def run_experiment(
     model.eval()
     metrics = eval_reid(model, te_ds, device=device, wildfusion=wildfusion, wildfusion_metric=wildfusion_metric)
     
-    # Determine model type for figures
-    model_type = "embedding"  # or "classifier" based on architecture
-    
     # Generate figures
     figures = {}
     evolution_fig = periodic_evaluator.plot()
     if evolution_fig is not None:
         figures["training_evolution"] = evolution_fig
     
+    # Determine model_type for validation report
+    # megadescriptor is swin-based, miewid is efficientnet-based
+    backbone_lower = backbone_name.lower()
+    if "swin" in backbone_lower or "megadescriptor" in backbone_lower:
+        model_type = "swin"
+    elif "efficient" in backbone_lower or "miewid" in backbone_lower:
+        model_type = "efficientnet"
+    else:
+        model_type = "swin"  # default
+    
     # Add validation report figures
-    figures.update(make_validation_report(model, te_ds, device=device))
+    figures.update(make_validation_report(
+        model, te_ds, device=device,
+        model_type=model_type,
+        loss_type=loss_type,
+        wildfusion_metric=wildfusion_metric
+    ))
     
     return TrainResult(
         model=model,

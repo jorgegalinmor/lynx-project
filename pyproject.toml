@@ -3,23 +3,22 @@ name = "lynx-xreid"
 version = "0.1.0"
 description = "Lynx re-identification project"
 readme = "README.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.13"
 dependencies = [
     "bcos>=0.1.2",
     "einops>=0.6.1",
     "hydra-core>=1.3.0",
     "kaggle>=1.7.4.5",
     "matplotlib>=3.8.0,<4.0.0",
-    "numpy>=1.26",
+    "numpy>=2.0",
     "omegaconf>=2.3.0",
     "opencv-python>=4.8.0",
     "pandas>=2.0.0,<3.0.0",
     "pytorch-metric-learning>=2.9.0",
     "rich>=13.0",
     "scikit-learn>=1.3.0,<2.0.0",
-    "sam3 @ git+https://github.com/facebookresearch/sam3@main",
     "timm>=1.0.0",
-    "torch>=2.1.0,<3.0.0",
+    "torch>=2.8.0",
     "torchvision>=0.16.0,<1.0.0",
     "typing-extensions>=4.10",
     "umap-learn>=0.5.9.post2",
@@ -31,6 +30,11 @@ dependencies = [
     "huggingface-hub>=0.35.1",
     "decord>=0.6.0",
     "psutil>=7.1.3",
+    "numba>=0.63.1",
+    "optuna>=4.6.0",
+    "zennit>=0.4.6",
+    "ipython>=9.8.0",
+    "ipykernel>=7.1.0",
 ]
 
 [project.optional-dependencies]
@@ -43,6 +47,8 @@ dev = [
     "pytest-cov>=4.0.0",
     "ruff>=0.0.350",
 ]
+##"sam3 @ git+https://github.com/facebookresearch/sam3@main",
+
 
 [build-system]
 requires = ["hatchling"]
