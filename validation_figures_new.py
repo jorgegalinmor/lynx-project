@@ -35,7 +35,7 @@ def extract_embeddings(
     """Extract embeddings and labels from dataset using the model."""
     model.eval().to(device)
     
-    feature_extractor = DeepFeatures(model, device=device)
+    feature_extractor = DeepFeatures(model, device=device, num_workers=0)
     feats = feature_extractor(dataset)
     
     # Normalize feats to (N, D) numpy array

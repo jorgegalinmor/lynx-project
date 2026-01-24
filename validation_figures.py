@@ -58,7 +58,7 @@ def to_feature_dataset(
 ) -> FeatureDataset:
     """Extract features from a WildlifeDataset using a model."""
     model = _to_device(model, device)
-    extractor = DeepFeatures(model, device=device)
+    extractor = DeepFeatures(model, device=device, num_workers=0)
     features = extractor(dataset)
     
     if isinstance(features, torch.Tensor):
@@ -153,7 +153,7 @@ def build_identity_prototypes(
 ) -> Tuple[torch.Tensor, List[str]]:
     """Build prototype embeddings for each identity by averaging."""
     model = _to_device(model, device)
-    extractor = DeepFeatures(model, device=device)
+    extractor = DeepFeatures(model, device=device, num_workers=0)
     features = extractor(dataset)
     
     if isinstance(features, torch.Tensor):
@@ -1619,7 +1619,7 @@ def make_validation_report(
     
     # Extract embeddings
     print("Extracting embeddings...")
-    extractor = DeepFeatures(model, device=device)
+    extractor = DeepFeatures(model, device=device, num_workers=0)
     features = extractor(test_dataset)
     
     # DeepFeatures may return: FeatureDataset, torch.Tensor, np.ndarray, or list of (feature, label) tuples

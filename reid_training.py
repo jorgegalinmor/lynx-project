@@ -3,6 +3,7 @@
 from __future__ import annotations
 from itertools import chain
 import math
+import sys
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Callable
 
@@ -231,7 +232,8 @@ def eval_reid(
     wildfusion_metric: Optional[WildFusion] = None
 ) -> Dict[str, float]:
     """Evaluate re-identification performance."""
-    feature_extractor = DeepFeatures(backbone, device=device)
+    # Use num_workers=0 to avoid multiprocessing deadlock with CUDA after training
+    feature_extractor = DeepFeatures(backbone, device=device, num_workers=0)
     feats = feature_extractor(dataset)
     
     # DeepFeatures returns a FeatureDataset with .features attribute
@@ -357,6 +359,45 @@ def _drop_rare_identities(
     return df[df[id_col].isin(keep_ids)].copy()
 
 
+def _add_training_label(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add a 'training_label' column that combines identity with orientation
+    when orientation is available and not None/NaN.
+    
+    For training, we want to distinguish between different orientations of the
+    same individual (e.g., 'lynx_001_left' vs 'lynx_001_right').
+    For validation, we still use just 'identity' for mAP/top1 computation.
+    
+    Args:
+        df: DataFrame with 'identity' column and optionally 'orientation' column
+        
+    Returns:
+        DataFrame with added 'training_label' column
+    """
+    df = df.copy()
+    
+    if 'orientation' in df.columns:
+        # Create combined label where orientation is available
+        def combine_label(row):
+            identity = row['identity']
+            orientation = row.get('orientation')
+            if orientation is not None and pd.notna(orientation) and str(orientation).strip():
+                return f"{identity}_{orientation}"
+            return identity
+        
+        df['training_label'] = df.apply(combine_label, axis=1)
+        
+        # Log statistics
+        n_with_orientation = (df['training_label'] != df['identity']).sum()
+        print(f"[INFO] Training labels: {n_with_orientation}/{len(df)} samples have orientation info")
+        print(f"[INFO] Unique identities: {df['identity'].nunique()}, Unique training labels: {df['training_label'].nunique()}")
+    else:
+        df['training_label'] = df['identity']
+        print(f"[INFO] No orientation column found, using identity as training label")
+    
+    return df
+
+
 class CustomTrainer(BasicTrainer):
     """Custom trainer with periodic evaluation support."""
     
@@ -427,7 +468,22 @@ class CustomTrainer(BasicTrainer):
         self.model.train()
         losses = []
         
-        for i, batch in enumerate(tqdm(loader, desc=f"Epoch {self.epoch}: ")):
+        # Detect if running in interactive TTY (disable progress bar in SLURM/non-TTY)
+        is_tty = sys.stdout.isatty()
+        
+        # Use leave=False and position=0 to keep a single updating line per epoch
+        # Disable tqdm entirely in non-TTY environments (SLURM) to avoid line spam
+        pbar = tqdm(
+            loader,
+            desc=f"Epoch {self.epoch}",
+            leave=False,
+            position=0,
+            file=sys.stdout,
+            dynamic_ncols=True,
+            disable=not is_tty,  # Disable progress bar in non-TTY (SLURM)
+            mininterval=5.0  # Reduce update frequency
+        )
+        for i, batch in enumerate(pbar):
             x, y = batch
             x = x.to(self.device)
             y = y.to(self.device)
@@ -466,7 +522,7 @@ class CustomTrainer(BasicTrainer):
             # Check for NaN loss and skip if needed
             loss_val = loss.item()
             if math.isnan(loss_val):
-                print(f"[WARNING] NaN loss at step {self._step}, skipping...")
+                tqdm.write(f"[WARNING] NaN loss at step {self._step}, skipping...")
                 continue
             
             losses.append(loss_val)
@@ -476,7 +532,13 @@ class CustomTrainer(BasicTrainer):
             if self.periodic_eval_callback is not None and self._step % self.eval_interval == 0:
                 self.periodic_eval_callback(self._step, loss_val)
         
-        return {"train_loss_epoch_avg": np.mean(losses) if losses else float('nan')}
+        avg_loss = np.mean(losses) if losses else float('nan')
+        
+        # Print epoch summary when tqdm is disabled (non-TTY/SLURM)
+        if not is_tty:
+            print(f"Epoch {self.epoch}: avg_loss={avg_loss:.4f}, batches={len(losses)}")
+        
+        return {"train_loss_epoch_avg": avg_loss}
 
 
 class PeriodicEvaluator:
@@ -492,7 +554,7 @@ class PeriodicEvaluator:
         self.history = []
     
     def __call__(self, step, train_loss):
-        print(f"\nEvaluating at step {step}...")
+        tqdm.write(f"Evaluating at step {step}...")
         self.model.eval()
         
         # When using AMP, run evaluation in no_grad context
@@ -515,7 +577,7 @@ class PeriodicEvaluator:
         metrics['train_loss'] = train_loss
         self.history.append(metrics)
         
-        print(f"Step {step}: Loss={train_loss:.4f}, top1={metrics['top1']:.4f}, mAP={metrics['mAP']:.4f}")
+        tqdm.write(f"Step {step}: Loss={train_loss:.4f}, top1={metrics['top1']:.4f}, mAP={metrics['mAP']:.4f}")
         return metrics
     
     def plot(self):
@@ -618,7 +680,10 @@ def hyperparam_search(
     print(f"[Optuna] Train/Val split: {len(tr_sub)} train, {len(va_sub)} val samples")
     print(f"[Optuna] Train identities: {tr_sub['identity'].nunique()}, Val identities: {va_sub['identity'].nunique()}")
     
-    # Pre-create validation dataset (same for all trials)
+    # Add training labels (identity + orientation for training)
+    tr_sub = _add_training_label(tr_sub)
+    
+    # Pre-create validation dataset (same for all trials) - uses identity only
     va_ds = WildlifeDataset(va_sub, transform=transforms[1], col_label='identity')
     
     def objective(trial: optuna.Trial) -> float:
@@ -626,12 +691,13 @@ def hyperparam_search(
         
         # Suggest optimizer choice
         optimizer_choice = trial.suggest_categorical("optimizer", ["sgd", "adamw"])
+        dynamic_margin_choice = trial.suggest_categorical("dynamic_margin", [True, False]) if lt == "arcface" else False
         
         # Suggest learning rate based on optimizer (SGD typically uses higher LR than AdamW)
         if optimizer_choice == "sgd":
-            lr = trial.suggest_float("lr", 1e-3, 1e-1, log=True)
+            lr = trial.suggest_float("lr", 1e-6, 1e-5, log=True)
         else:  # adamw
-            lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+            lr = trial.suggest_float("lr", 1e-6, 1e-5, log=True)
         
         # Suggest hyperparameters based on loss type
         if lt == "arcface":
@@ -639,7 +705,7 @@ def hyperparam_search(
                 "lr": lr,
                 "margin_start": trial.suggest_float("margin_start", 0.3, 0.7),
                 "scale": trial.suggest_int("scale", 30, 64),
-                "dynamic_margin": dynamic_margin,
+                "dynamic_margin": dynamic_margin_choice,
                 "optimizer": optimizer_choice,
             }
             if dynamic_margin:
@@ -658,8 +724,8 @@ def hyperparam_search(
         else:
             raise ValueError(f"Unknown loss_type: {loss_type}")
         
-        # Create training dataset
-        tr_ds = WildlifeDataset(tr_sub, transform=transforms[0], col_label='identity')
+        # Create training dataset - uses training_label (identity + orientation)
+        tr_ds = WildlifeDataset(tr_sub, transform=transforms[0], col_label='training_label')
         
         # Build model fresh for each trial
         model, emb_dim = build_backbone(backbone_name, pretrained, img_size, grad_checkpointing)
@@ -667,7 +733,7 @@ def hyperparam_search(
         
         loss_objective = build_objective(
             loss_type,
-            num_classes=tr_sub['identity'].nunique(),
+            num_classes=tr_sub['training_label'].nunique(),
             embedding_dim=embedding_dim_trial,
             params=hp
         )
@@ -676,12 +742,12 @@ def hyperparam_search(
         if optimizer_choice == "sgd":
             optimizer = torch.optim.SGD(
                 list(model.parameters()) + list(loss_objective.parameters()),
-                lr=lr, momentum=0.9, weight_decay=1e-4
+                lr=lr, momentum=0.9, weight_decay=0.05
             )
         else:
             optimizer = torch.optim.AdamW(
                 list(model.parameters()) + list(loss_objective.parameters()),
-                lr=lr, weight_decay=1e-4
+                lr=lr, weight_decay=0.05
             )
         
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -744,7 +810,6 @@ def hyperparam_search(
     return {
         "params": best_params,
         "score": study.best_value,
-        "study": study  # Include study object for further analysis
     }
 
 
@@ -765,7 +830,7 @@ def wildfusion_pipeline(model: torch.nn.Module, img_size: int = 224) -> WildFusi
     ]
     
     priority_pipeline = SimilarityPipeline(
-        DeepFeatures(model, device="cuda"),
+        DeepFeatures(model, device="cuda", num_workers=0),
         CosineSimilarity()
     )
     
@@ -878,7 +943,7 @@ def run_experiment(
             loss_type=loss_type,
             embedding_dim=embedding_dim,
             val_split=0.2,
-            epochs=epochs // 5,  # Shorter for HP search
+            epochs=epochs // 2,  # Shorter for HP search
             batch_size=batch_size,
             num_workers=num_workers,
             seed=seed,
@@ -902,14 +967,19 @@ def run_experiment(
     
     embedding_dim = embedding_dim if embedding_dim is not None else backbone_emb
     
+    # Add training labels to train_df (identity + orientation for training)
+    train_df = _add_training_label(train_df)
+    
     # Create datasets
-    tr_ds = WildlifeDataset(train_df, transform=transforms[0], col_label='identity')
+    # Training uses training_label (identity + orientation when available)
+    tr_ds = WildlifeDataset(train_df, transform=transforms[0], col_label='training_label')
+    # Validation uses identity only for mAP/top1 computation
     te_ds = WildlifeDataset(test_df, transform=transforms[1], col_label='identity')
     
-    # Build objective
+    # Build objective - num_classes based on training_label (more classes with orientation)
     objective = build_objective(
         loss_type,
-        num_classes=train_df['identity'].nunique(),
+        num_classes=train_df['training_label'].nunique(),
         embedding_dim=embedding_dim,
         params=best
     )
@@ -964,10 +1034,12 @@ def run_experiment(
     
     # Finetune if provided
     if finetune_df is not None and finetune_epochs > 0:
-        ft_ds = WildlifeDataset(finetune_df, transform=transforms[0], col_label='identity')
+        # Add training labels to finetune_df (identity + orientation)
+        finetune_df = _add_training_label(finetune_df)
+        ft_ds = WildlifeDataset(finetune_df, transform=transforms[0], col_label='training_label')
         ft_obj = build_objective(
             loss_type,
-            num_classes=finetune_df['identity'].nunique(),
+            num_classes=finetune_df['training_label'].nunique(),
             embedding_dim=embedding_dim,
             params=best
         )

@@ -156,21 +156,21 @@ def parse_args() -> argparse.Namespace:
         "--hparam-cv",
         dest="hparam_cv",
         action="store_true",
-        help="Enable hyperparameter CV (default: on).",
+        help="Enable hyperparameter search with Optuna (default: off).",
     )
     p.add_argument(
         "--no-hparam-cv",
         dest="hparam_cv",
         action="store_false",
-        help="Disable hyperparameter CV.",
+        help="Disable hyperparameter search.",
     )
     p.set_defaults(hparam_cv=False)
 
     p.add_argument(
-        "--cv-splits",
+        "--n-trials",
         type=int,
-        default=3,
-        help="Number of CV splits.",
+        default=100,
+        help="Number of Optuna hyperparameter optimization trials (default: 100).",
     )
     p.add_argument(
         "--grid",
@@ -180,6 +180,37 @@ def parse_args() -> argparse.Namespace:
             "Hyperparameter grid for run_experiment. Either a path to a JSON file "
             "or a JSON string. Example: '{\"lr\": [1e-3, 1e-4]}'"
         ),
+    )
+
+    # --- ArcFace parameters (MiewID-style defaults) ---
+    p.add_argument(
+        "--lr",
+        type=float,
+        default=0.001,
+        help="Learning rate (default: 0.001, lower to prevent NaN with ArcFace).",
+    )
+    p.add_argument(
+        "--arcface-scale",
+        type=float,
+        default=51.0,
+        help="ArcFace scale parameter (default: 51, MiewID-style).",
+    )
+    p.add_argument(
+        "--arcface-margin-start",
+        type=float,
+        default=0.5,
+        help="ArcFace starting margin for dynamic scheduling (default: 0.5).",
+    )
+    p.add_argument(
+        "--arcface-margin-end",
+        type=float,
+        default=1.0,
+        help="ArcFace ending margin for dynamic scheduling (default: 1.0).",
+    )
+    p.add_argument(
+        "--no-dynamic-margin",
+        action="store_true",
+        help="Disable dynamic margin scheduling (use fixed margin).",
     )
 
     # --- Misc run_experiment flags / options ---
@@ -287,10 +318,26 @@ def main() -> None:
               f"with {len(finetune_df)} samples.")
 
     # --- Optional hyperparameter grid ---
-    grid = load_grid(args.grid) if args.grid is not None else None
+    # If no grid provided, build one from CLI args (MiewID-style defaults)
+    if args.grid is not None:
+        grid = load_grid(args.grid)
+    else:
+        # Build default grid with CLI parameters
+        grid = {
+            "lr": args.lr,
+            "scale": args.arcface_scale,
+            "margin_start": args.arcface_margin_start,
+            "margin_end": args.arcface_margin_end,
+            "dynamic_margin": not args.no_dynamic_margin,
+        }
+        print(f"[INFO] Using ArcFace params: scale={args.arcface_scale}, "
+              f"margin={args.arcface_margin_start}->{args.arcface_margin_end}, "
+              f"dynamic={not args.no_dynamic_margin}, lr={args.lr}")
 
     # --- Run experiment ---
     print("[INFO] Starting run_experiment() ...")
+    if args.hparam_cv:
+        print(f"[INFO] Optuna hyperparameter search enabled with n_trials={args.n_trials}")
     results = run_experiment(
         train_df=train_df,
         test_df=test_df,
@@ -300,7 +347,6 @@ def main() -> None:
         loss_type=args.loss_type,
         optimizer_name=args.optimizer,
         hparam_cv=args.hparam_cv,
-        cv_splits=args.cv_splits,
         epochs=args.epochs,
         finetune_epochs=args.finetune_epochs,
         batch_size=args.batch_size,
@@ -316,6 +362,7 @@ def main() -> None:
         stratify_col=args.stratify_col,
         grid=grid,
         wildfusion=args.wildfusion,
+        n_trials=args.n_trials,
     )
 
     # --- Save TrainResult ---
