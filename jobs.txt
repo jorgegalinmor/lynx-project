@@ -1,0 +1,215 @@
+sbatch --gpus=1 --mem=32G --time=8:00:00 --wrap \
+"uv run run_experiment.py \
+    --no-hparam-cv \
+    --pretrained-backbone \
+    --dataset iberian \
+    --out-root runs \
+    --loss-type triplet \
+    --epochs 5 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+sbatch --gpus=1 --mem=32G --time=8:00:00 --wrap \
+"uv run run_experiment.py \
+    --no-hparam-cv \
+    --pretrained-backbone \
+    --dataset iberian \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --out-root runs \
+    --loss-type triplet \
+    --epochs 5 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+
+sbatch --gpus=1 --mem=32G --time=8:00:00 --wrap \
+"uv run run_experiment.py \
+    --no-hparam-cv \
+    --pretrained-backbone \
+    --dataset iberian \
+    --out-root runs \
+    --loss-type triplet \
+    --epochs 5 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+sbatch --gpus=1 --mem=32G --time=8:00:00 --wrap \
+"uv run run_experiment.py \
+    --no-hparam-cv \
+    --pretrained-backbone \
+    --dataset iberian \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --out-root runs \
+    --loss-type triplet \
+    --epochs 5 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_triplet \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_efficientnet_triplet \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles"
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_arcface \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_efficientnet_arcface \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_triplet_wildfusion \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_triplet_wildfusion \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_arcface_wildfusion \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+sbatch --gpus=1 --mem=32G --time=48:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset iberian \
+    --out-root runs/iberian_swin_arcface_wildfusion \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles \
+    --wildfusion" 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Experiments on larger dataset (w10k_lynx) from scratch
+sbatch --gpus=1 --mem=32G --time=100:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset w10k_eurolynx \
+    --out-root runs/w10k_eurolynx_swin_triplet \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+
+sbatch --gpus=1 --mem=32G --time=100:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset w10k_eurolynx \
+    --out-root runs/w10k_eurolynx_efficientnet_triplet \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type triplet \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+
+sbatch --gpus=1 --mem=32G --time=100:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset w10k_eurolynx \
+    --out-root runs/w10k_eurolynx_swin_arcface \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles" 
+
+sbatch --gpus=1 --mem=32G --time=100:00:00 --wrap \
+"uv run run_experiment.py \
+    --dataset w10k_eurolynx \
+    --out-root runs/w10k_eurolynx_efficientnet_arcface \
+    --backbone-name tf_efficientnetv2_s_in21k \
+    --loss-type arcface \
+    --epochs 500 \
+    --batch-size 64 \
+    --device cuda \
+    --save-fig-pickles"
